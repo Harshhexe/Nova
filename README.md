@@ -36,7 +36,11 @@ The preview is ad-hoc signed and unnotarized. macOS may block it under your secu
 
 ### Passkeys in the macOS preview
 
-The preview cannot use website passkeys saved in Apple Passwords. If GitHub reports partial passkey support, open [GitHub’s passkey sign-in](https://github.com/login?passkey=true) in Safari. To sign in inside NOVA, use your password and an already configured second factor. Each browser has its own session.
+If a website requires an Apple Passwords passkey, use **File → Open Page in Safari** from a regular NOVA window. Sign-in in Safari uses Safari’s own session. Browser-wide Apple Passwords support inside NOVA requires [Apple’s browser passkey entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential) and an integration with Apple's browser authentication APIs.
+
+- **Settings → Browser Settings → Safety** groups HTTPS-only mode, phishing protection, and executable download warnings. Phishing checks happen locally against the downloaded [PhishDestroy active list](https://github.com/phishdestroy/destroylist). NOVA shows when it is still waiting for the first list.
+- **File → Install This Site as an App** creates a macOS app in `~/Applications/NOVA Web Apps`. Each site opens in a separate window with its own cookies and storage. Open or remove the launcher through **File → Show Installed Web Apps**.
+- **View → Translate Page** offers ten target languages. NOVA tries local translation when a language model is available. With your approval, a regular tab can open a translated public page via [Google Translate](https://support.google.com/translate/answer/2534559) when local translation is unavailable.
 
 NOVA’s saved logins are encrypted locally with Electron’s OS-backed storage. Support for Apple Passwords across websites requires [Apple’s managed browser entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential) and an implementation that uses the browser authorization APIs.
 

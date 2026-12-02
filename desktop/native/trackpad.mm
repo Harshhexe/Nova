@@ -2,6 +2,7 @@
 #include <node_api.h>
 
 napi_value RequestDefaultBrowser(napi_env env, napi_callback_info info);
+napi_value OpenUniversalLink(napi_env env, napi_callback_info info);
 napi_value SwapAppBundles(napi_env env, napi_callback_info info);
 
 static id monitor;
@@ -61,6 +62,9 @@ NAPI_MODULE_INIT() {
   napi_value requestDefaultBrowser;
   napi_create_function(env, "requestDefaultBrowser", NAPI_AUTO_LENGTH, RequestDefaultBrowser, nullptr, &requestDefaultBrowser);
   napi_set_named_property(env, exports, "requestDefaultBrowser", requestDefaultBrowser);
+  napi_value openUniversalLink;
+  napi_create_function(env, "openUniversalLink", NAPI_AUTO_LENGTH, OpenUniversalLink, nullptr, &openUniversalLink);
+  napi_set_named_property(env, exports, "openUniversalLink", openUniversalLink);
   napi_value swapAppBundles;
   napi_create_function(env, "swapAppBundles", NAPI_AUTO_LENGTH, SwapAppBundles, nullptr, &swapAppBundles);
   napi_set_named_property(env, exports, "swapAppBundles", swapAppBundles);

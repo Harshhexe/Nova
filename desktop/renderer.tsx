@@ -32,11 +32,14 @@ type BrowserState = {
   pageBlur: boolean; toolbarBlur: boolean; searchEngine: string;
   preferences: {
     sleepTabs: boolean;
+    httpsOnly: boolean; blockPhishing: boolean; warnDownloads: boolean;
     sidebar: string[]; toolbar: string[]; fontSize: number; defaultZoom: number;
     newTabPage: string; restoreTabs: boolean; rememberHistory: boolean; liveSuggestions: boolean; offerSaveLogins: boolean; blockAds: boolean; swipeHistory: boolean; pinchOverview: boolean; pinchOpenTab: boolean; downloadFolder: string;
   };
   media: { id: string; title: string; artist: string; artwork: string; favicon?: string; url: string; tabTitle: string; playing: boolean; currentTime: number; duration: number }[];
   contentBlocking: 'off' | 'basic' | 'full';
+  phishingStatus: 'off' | 'waiting' | 'ready' | 'cached';
+  canTryHttps?: boolean;
   extensions: { path: string; id?: string; name: string; version?: string; error?: string }[];
   history: Link[]; bookmarks: Link[]; favorites: Favorite[]; favoriteLimit: number; downloads: { id: string; name: string; status: string; progress: number; canResume?: boolean; canControl?: boolean }[];
 };
@@ -60,9 +63,9 @@ declare global {
 }
 
 const initial: BrowserState = { spaces: [], spaceId: "personal", tray: [], privateMode: false, defaultBrowser: 'unavailable', savedLogins: [], tabs: [], sidebar: true, pageBlur: true, toolbarBlur: true, searchEngine: 'google', zoom: 100, platform: '', history: [], bookmarks: [], favorites: [], favoriteLimit: 0, downloads: [],
-  media: [], contentBlocking: 'off',
+  media: [], contentBlocking: 'off', phishingStatus: 'waiting',
   extensions: [],
-  preferences: { sleepTabs: true, sidebar: ['bookmarks', 'history', 'downloads'], toolbar: ['back', 'forward', 'reload', 'bookmark', 'copy', 'new-tab', 'tabs'], fontSize: 16, defaultZoom: 100, newTabPage: 'dashboard', restoreTabs: true, rememberHistory: true, liveSuggestions: true, offerSaveLogins: true, blockAds: true, swipeHistory: true, pinchOverview: true, pinchOpenTab: true, downloadFolder: '' }
+  preferences: { sleepTabs: true, httpsOnly: false, blockPhishing: true, warnDownloads: true, sidebar: ['bookmarks', 'history', 'downloads'], toolbar: ['back', 'forward', 'reload', 'bookmark', 'copy', 'new-tab', 'tabs'], fontSize: 16, defaultZoom: 100, newTabPage: 'dashboard', restoreTabs: true, rememberHistory: true, liveSuggestions: true, offerSaveLogins: true, blockAds: true, swipeHistory: true, pinchOverview: true, pinchOpenTab: true, downloadFolder: '' }
 };
 const tabDragType = 'application/x-nova-tab';
 const favoriteDragType = 'application/x-nova-favorite';
@@ -725,7 +728,6 @@ function Browser() {
 
   return <div className={'browser ' + (state.sidebar ? 'with-sidebar ' : '') + (state.platform === 'darwin' && !state.fullscreen ? 'mac' : '')} style={backdropStyle}>
     <header className="chrome">
-      <div className="toolbar-glass" aria-hidden="true" />
       {swipe && (swipe.direction === 'back' ? state.canBack : state.canForward) && <div className={`swipe-indicator ${swipe.direction}`} role="status">
         {swipe.direction === 'back' ? <><ArrowLeft size={22} /> Back</> : <>Forward <ArrowRight size={22} /></>}
       </div>}
@@ -1025,6 +1027,26 @@ function Browser() {
               <span><strong>Manage extensions</strong><small>Load a compatible unpacked extension from a local folder.</small></span>
               <button className="text-button" type="button" onClick={() => show('extensions')}>Open Extensions</button>
             </div>
+            {state.platform === 'darwin' && !state.privateMode && <>
+              <h2 className="settings-group-title">Web apps</h2>
+              <div className="setting-row">
+                <span><strong>Installed web apps</strong><small>Install an HTTPS site from the File menu. Open or remove its app in Finder.</small></span>
+                <button className="text-button" type="button" onClick={() => run('show-web-apps')}>Show in Finder</button>
+              </div>
+            </>}
+            <h2 className="settings-group-title">Safety</h2>
+            {([
+              ['blockPhishing', 'Block known phishing sites', state.phishingStatus === 'waiting'
+                ? 'Waiting for the first PhishDestroy list download.'
+                : state.phishingStatus === 'cached' ? 'Using the last downloaded PhishDestroy list.'
+                : 'Check site domains locally against the PhishDestroy list.'],
+              ['httpsOnly', 'HTTPS-only mode', 'Block unencrypted pages. Local development addresses still work.'],
+              ['warnDownloads', 'Warn before risky downloads', 'Ask before keeping executable files and installers.']
+            ] as const).map(([key, title, detail]) => <label className="setting-row" key={key}>
+              <span><strong>{title}</strong><small>{detail}</small></span>
+              <input type="checkbox" role="switch" aria-label={title} checked={prefs[key]}
+                onChange={event => run('preference', { key, value: event.target.checked })} />
+            </label>)}
             <h2 className="settings-group-title">Privacy and data</h2>
             <label className="setting-row">
               <span><strong>Ads and trackers</strong><small>{state.contentBlocking === 'basic' ? 'Basic blocking is active while the full filters load.' : 'Choose whether NOVA blocks ads and trackers across websites.'} Reload open pages after changing this.</small></span>
@@ -1137,7 +1159,7 @@ function Browser() {
             </div>) : <p className="empty">{filter ? 'No matching pages.' : panel === 'history' ? 'Visited pages will appear here.' : 'Use the bookmark button to save a page.'}</p>)}
         </div>
       </section>}
-      {!panel && tab?.error && <div className="page-error"><CircleAlert size={32}/><h1>This page couldn’t load</h1><p>{tab.error}</p><button className="text-button" onClick={() => run('reload')}>Try again</button></div>}
+      {!panel && tab?.error && <div className="page-error"><CircleAlert size={32}/><h1>This page couldn’t load</h1><p>{tab.error}</p><button className="text-button" onClick={() => run(state.canTryHttps ? 'try-https' : 'reload')}>{state.canTryHttps ? 'Try HTTPS' : 'Try again'}</button></div>}
     </main>
     {panel === 'tabs' && state.tabPreviews && <TabOverview
       splitFrom={chooseSplit ? state.activeId : undefined} tabs={orderedTabs} activeId={state.activeId} previews={state.tabPreviews}

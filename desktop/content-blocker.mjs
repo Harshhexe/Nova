@@ -7,7 +7,7 @@ const basicFilters = [
   '||adnxs.com^', '||amazon-adsystem.com^'
 ].join('\n');
 
-export function createContentBlocker(webSession, cachePath, onChange, isAllowed = () => false) {
+export function createContentBlocker(webSession, cachePath, onChange, isAllowed = () => false, navigationWarning = () => '') {
   let engine = ElectronBlocker.parse(basicFilters, { loadCosmeticFilters: false });
   let full = false;
   let requested = false;
@@ -20,20 +20,21 @@ export function createContentBlocker(webSession, cachePath, onChange, isAllowed 
     for (const method of ['onBeforeRequest', 'onHeadersReceived']) {
       const handle = engine[method];
       engine[method] = (details, callback) => {
-        const top = details.resourceType === 'mainFrame' ? details.url : details.frame?.top?.url || details.webContents?.getURL();
+        const mainFrame = details.resourceType === 'mainFrame';
+        if (method === 'onBeforeRequest' && mainFrame && navigationWarning(details.url)) return callback({ cancel: true });
+        if (!requested) return callback({});
+        const top = mainFrame ? details.url : details.frame?.top?.url || details.webContents?.getURL();
         return isAllowed(top) ? callback({}) : handle(details, callback);
       };
     }
     const inject = engine.onInjectCosmeticFilters;
     engine.onInjectCosmeticFilters = (event, url, message) =>
-      isAllowed(event.senderFrame?.top?.url || url) ? undefined : inject(event, url, message);
+      !requested || isAllowed(event.senderFrame?.top?.url || url) ? undefined : inject(event, url, message);
   }
 
   function apply() {
     configureExceptions();
-    const enabled = engine.isBlockingEnabled(webSession);
-    if (requested && !enabled) engine.enableBlockingInSession(webSession);
-    if (!requested && enabled) engine.disableBlockingInSession(webSession);
+    if (!engine.isBlockingEnabled(webSession)) engine.enableBlockingInSession(webSession);
     onChange(requested ? (full ? 'full' : 'basic') : 'off');
   }
 

@@ -1,9 +1,9 @@
 import { createRequire } from 'node:module';
 import { app, BrowserWindow, Menu, WebContentsView, ipcMain, session, shell, clipboard, protocol, net, dialog, screen } from 'electron';
-import { readFile, realpath, writeFile, rename, mkdtemp, rm } from 'node:fs/promises';
-import { mkdirSync } from 'node:fs';
+import { copyFile, readFile, realpath, writeFile, rename, mkdtemp, rm } from 'node:fs/promises';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { basename, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -14,8 +14,13 @@ import { suggestionsHandler } from '../server/suggestions.mjs';
 import { createContentBlocker } from './content-blocker.mjs';
 import { createBrowserUpdater } from './browser-updates.mjs';
 import { openTrayStore } from './tray.mjs';
+import { createExternalAppLauncher, externalAppUrl } from './external-apps.mjs';
+import { createBrowserSafety, riskyDownload, safetyMessages } from './browser-safety.mjs';
+import { hostedTranslationUrl, translateDocument, translationLanguages } from './page-translation.mjs';
+import { installWebApp, readWebApp, webAppPage, webAppsDirectory } from './web-apps.mjs';
 
 const privateMode = app.commandLine.hasSwitch('nova-private');
+const webAppId = app.commandLine.getSwitchValue('nova-web-app');
 const root = fileURLToPath(new URL('../', import.meta.url));
 const chromePath = join(root, 'desktop-dist/index.html');
 const chromeUrl = pathToFileURL(chromePath).href;
@@ -24,8 +29,8 @@ const startUrl = 'nova://home/';
 const spotlightUrl = 'nova://home/?spotlight';
 const startFiles = join(root, 'dist');
 const sidebarWidth = 60;
+const topInset = 49;
 const pageGap = 5;
-const topInset = 49 + pageGap;
 const favoriteLimit = 3;
 const searchEngines = {
   google: 'https://www.google.com/search?q=',
@@ -49,6 +54,7 @@ let window;
 let readyForExternalLinks = false;
 const pendingExternalLinks = [];
 let requestDefaultBrowser;
+let openUniversalLink;
 let isDefaultBrowser = false;
 let settingDefaultBrowser = false;
 let updater;
@@ -77,7 +83,6 @@ let mediaCloseTimer;
 let fullscreenPage;
 let pageBackdrop = { top: '', side: '' };
 let backdropRevision = 0;
-let backdropDirty = true;
 let capturingBackdrop = false;
 let panel = false;
 let tabPreviews;
@@ -95,11 +100,17 @@ const iconDefaults = {
 function defaultPreferences() {
   return {
     ...iconDefaults, fontSize: 16, defaultZoom: 100, newTabPage: 'dashboard',
+    httpsOnly: app.commandLine.hasSwitch('nova-private-https-only'),
+    blockPhishing: app.commandLine.getSwitchValue('nova-private-block-phishing') !== 'false',
+    warnDownloads: app.commandLine.getSwitchValue('nova-private-warn-downloads') !== 'false',
     sleepTabs: true, restoreTabs: !privateMode, rememberHistory: !privateMode, liveSuggestions: !privateMode, offerSaveLogins: !privateMode, blockAds: app.commandLine.getSwitchValue('nova-private-block-ads') !== 'false', swipeHistory: true, pinchOverview: true, pinchOpenTab: true, downloadFolder: app.getPath('downloads')
   };
 }
 let preferences;
 let contentBlocker;
+let browserSafety;
+let installingWebApp = false;
+let pendingDownloadApproval = false;
 let contentBlocking = 'off';
 let clearingData = false;
 const pageFontRules = new WeakMap();
@@ -201,7 +212,10 @@ async function openPrivateWindow(url = '') {
     const args = [
       ...(app.isPackaged ? [] : [fileURLToPath(import.meta.url)]),
       '--nova-private', '--nova-private-stdin', '--user-data-dir=' + profile,
-      '--nova-private-engine=' + searchEngine, '--nova-private-block-ads=' + preferences.blockAds
+      '--nova-private-engine=' + searchEngine, '--nova-private-block-ads=' + preferences.blockAds,
+      ...(preferences.httpsOnly ? ['--nova-private-https-only'] : []),
+      '--nova-private-block-phishing=' + preferences.blockPhishing,
+      '--nova-private-warn-downloads=' + preferences.warnDownloads
     ];
     const child = spawn(process.execPath, args, { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
     privateWindows.add(child);
@@ -305,53 +319,192 @@ async function togglePictureInPicture(frame) {
     if (window && !window.isDestroyed()) void dialog.showMessageBox(window, { message: 'Picture in Picture is unavailable for this video.' });
   }
 }
+
 const whatsAppOrigin = 'https://web.whatsapp.com';
 const whatsAppAppUrl = 'whatsapp://';
-let whatsAppOpenPending = false;
+const launchExternalApp = createExternalAppLauncher({
+  resolveApp: url => app.getApplicationInfoForProtocol(url),
+  confirmOpen: async ({ name, origin, scheme }) => {
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'question', title: 'Open external app',
+      message: `Open ${name}?`,
+      detail: `${origin} is asking to open a ${scheme} link in this app.`,
+      buttons: ['Cancel', 'Open App'], defaultId: 0, cancelId: 0
+    });
+    return response === 1;
+  },
+  open: url => shell.openExternal(url),
+  report: (message, detail) => dialog.showMessageBox(window, { type: 'info', message, detail })
+});
 
-function whatsAppLink(contents, destination) {
-  if (contents.isDestroyed() || contents !== showing?.webContents ||
-      secureOrigin(contents.getURL()) !== whatsAppOrigin || typeof destination !== 'string' ||
-      destination.length > 2048 || /[\x00-\x20\x7f]/.test(destination)) return '';
-  try {
-    const url = new URL(destination);
-    return url.protocol === 'whatsapp:' && !url.username && !url.password ? url.href : '';
-  } catch { return ''; }
+function openExternalApp(contents, destination, sourceUrl) {
+  if (contents.isDestroyed() || contents !== showing?.webContents) return;
+  const page = contents.getURL();
+  const origin = secureOrigin(sourceUrl);
+  if (!origin || secureOrigin(page) !== origin) return;
+  const frame = contents.mainFrame;
+  void launchExternalApp(destination, origin, () => window && !window.isDestroyed() &&
+    !contents.isDestroyed() && contents === showing?.webContents &&
+    contents.mainFrame === frame && contents.getURL() === page);
 }
 
-async function openWhatsApp(contents, destination, confirm = true) {
-  const url = whatsAppLink(contents, destination);
-  if (!url || whatsAppOpenPending || window.isDestroyed()) return;
-  whatsAppOpenPending = true;
+function openPageInSafari() {
+  const contents = showing?.webContents;
+  if (privateMode || !contents || contents.isDestroyed()) return;
+  const url = webUrl(contents.getURL());
+  if (!url.startsWith('https://')) return;
+  const { username, password } = new URL(url);
+  if (username || password) return;
+  const launch = spawn('/usr/bin/open', ['-b', 'com.apple.Safari', url], { stdio: 'ignore' });
+  const report = () => {
+    if (window && !window.isDestroyed()) void dialog.showMessageBox(window, { message: 'Couldn’t open Safari.' });
+  };
+  launch.once('error', report);
+  launch.once('exit', code => { if (code !== 0) report(); });
+}
+
+async function installCurrentWebApp() {
+  if (process.platform !== 'darwin' || privateMode || installingWebApp) return;
+  const contents = showing?.webContents;
+  const url = contents && webAppPage(contents.getURL());
+  if (!url || active()?.error || contents.isDestroyed()) return;
+  installingWebApp = true;
   try {
-    if (!app.getApplicationNameForProtocol(url)) throw Error('No registered app');
-    if (confirm) {
-      const { response } = await dialog.showMessageBox(window, {
-        message: 'Open WhatsApp Desktop?',
-        detail: 'WhatsApp Web wants to open the installed WhatsApp app.',
-        buttons: ['Cancel', 'Open WhatsApp'], defaultId: 1, cancelId: 0
-      });
-      if (response !== 1 || !whatsAppLink(contents, url)) return;
-    }
-    await shell.openExternal(url);
-  } catch {
-    if (!window.isDestroyed()) {
-      void dialog.showMessageBox(window, { message: 'NOVA couldn’t open WhatsApp Desktop.' });
-    }
+    const title = contents.getTitle().replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '').trim().slice(0, 56) || new URL(url).hostname;
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'question', title: 'Install web app', message: `Install ${title}?`,
+      detail: `${new URL(url).origin} will open in its own window with separate cookies and logins.`,
+      buttons: ['Cancel', 'Install'], defaultId: 1, cancelId: 0
+    });
+    if (response !== 1 || contents.isDestroyed() || showing?.webContents !== contents || webAppPage(contents.getURL()) !== url) return;
+    const path = await installWebApp({
+      home: app.getPath('home'), browserProfile: app.getPath('userData'), executable: process.execPath,
+      entry: app.isPackaged ? undefined : fileURLToPath(import.meta.url), url, title,
+      icon: join(process.resourcesPath, 'electron.icns')
+    });
+    const error = await shell.openPath(path);
+    if (error) throw Error(error);
+  } catch (error) {
+    console.warn('NOVA web app installation failed:', error.message);
+    if (window && !window.isDestroyed()) void dialog.showMessageBox(window, { message: 'Couldn’t install or open this web app.' });
   } finally {
-    whatsAppOpenPending = false;
+    installingWebApp = false;
   }
 }
 
-function updatePageUserAgent(contents, url) {
-  const original = webSession.getUserAgent();
-  // Leave the real Chromium version and platform intact for WhatsApp’s browser checks.
-  const userAgent = secureOrigin(url) === whatsAppOrigin
-    ? original.replace(/\s+(?:NOVABrowser|Electron)\/[\w.-]+/g, '')
-    : original;
-  if (contents.getUserAgent() !== userAgent) contents.setUserAgent(userAgent);
+async function showInstalledWebApps() {
+  const directory = webAppsDirectory(app.getPath('home'));
+  try {
+    await mkdir(directory, { recursive: true });
+    if (await shell.openPath(directory)) throw Error('Could not open the web apps directory');
+  } catch {
+    if (window && !window.isDestroyed()) void dialog.showMessageBox(window, { message: 'Couldn’t open the web apps folder.' });
+  }
 }
 
+async function translatePage(contents, language) {
+  if (!contents || contents.isDestroyed() || !webUrl(contents.getURL()) || active()?.error) return;
+  const url = contents.getURL();
+  const current = () => window && !window.isDestroyed() && !contents.isDestroyed() &&
+    contents.getURL() === url && (webAppId || showing?.webContents === contents);
+  const result = await translateDocument(contents, language).catch(() => 'unavailable');
+  if (!language || !current() || ['translated', 'same', 'cancelled'].includes(result)) return;
+  const fallback = result === 'unavailable' && !privateMode && !webAppId && hostedTranslationUrl(url, language);
+  const { response } = await dialog.showMessageBox(window, {
+    type: 'info', title: 'Translate page',
+    message: result === 'empty' ? 'This page has no text to translate.' : 'On-device translation is unavailable for this page.',
+    detail: fallback ? 'Google Translate can open a translated copy in a new tab. It receives the public page address without the query or fragment.' : undefined,
+    buttons: fallback ? ['Cancel', 'Open in Google Translate'] : ['OK'], defaultId: 0, cancelId: 0
+  });
+  if (fallback && response === 1 && current()) newTab(fallback);
+}
+
+function translationMenu(getContents) {
+  return {
+    label: 'Translate Page',
+    submenu: [
+      ...translationLanguages.map(([language, label]) => ({
+        label, click: () => void translatePage(getContents(), language)
+      })),
+      { type: 'separator' },
+      { label: 'Show Original', click: () => void translatePage(getContents(), null) }
+    ]
+  };
+}
+
+async function chooseRiskyDownloadPath(filename, folder) {
+  if (pendingDownloadApproval || !window || window.isDestroyed()) return '';
+  pendingDownloadApproval = true;
+  try {
+    const label = filename.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '').slice(0, 160);
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'warning', title: 'Download warning', message: 'This file can run software on your device.',
+      detail: label, buttons: ['Cancel Download', 'Keep Download'], defaultId: 0, cancelId: 0
+    });
+    if (response !== 1 || window.isDestroyed()) return '';
+    const { canceled, filePath } = await dialog.showSaveDialog(window, {
+      title: 'Keep download', defaultPath: join(folder, filename)
+    });
+    return canceled ? '' : filePath;
+  } catch { return ''; }
+  finally { pendingDownloadApproval = false; }
+}
+
+function protectDownload(item, filename, folder, onChange) {
+  let directory;
+  try {
+    directory = mkdtempSync(join(tmpdir(), 'nova-download-'));
+  } catch {
+    item.cancel();
+    onChange?.('cancelled');
+    return;
+  }
+  const temporary = join(directory, 'download');
+  item.setSavePath(temporary);
+  let finished = false;
+  const completion = new Promise(resolve => item.once('done', (_event, status) => {
+    finished = true;
+    resolve(status);
+  }));
+  // Small downloads can finish even after DownloadItem.pause(). Keep the file
+  // in a private temporary directory until the user chooses to save it.
+  setImmediate(async () => {
+    try {
+      const destination = await chooseRiskyDownloadPath(filename, folder);
+      if (!destination) {
+        if (!finished) item.cancel();
+        await completion;
+        onChange?.('cancelled');
+        return;
+      }
+      onChange?.('progressing');
+      const status = await completion;
+      if (status !== 'completed') {
+        onChange?.(status);
+        return;
+      }
+      await rename(temporary, destination).catch(async error => {
+        if (error.code !== 'EXDEV') throw error;
+        const staging = await mkdtemp(join(dirname(destination), '.nova-download-'));
+        try {
+          const copy = join(staging, 'download');
+          await copyFile(temporary, copy);
+          await rename(copy, destination);
+        } finally {
+          await rm(staging, { recursive: true, force: true }).catch(() => {});
+        }
+      });
+      onChange?.('completed', destination);
+    } catch {
+      if (!finished) item.cancel();
+      await completion;
+      onChange?.('interrupted');
+      if (window && !window.isDestroyed()) void dialog.showMessageBox(window, { message: 'Couldn’t save the download.' });
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+}
 
 function pageContextMenu(contents, params) {
   if (contents !== showing?.webContents || tour) return;
@@ -368,6 +521,21 @@ function pageContextMenu(contents, params) {
     { label: 'Copy Link Address', click: () => clipboard.writeText(link) },
     { label: 'Save Link As…', click: () => contents.downloadURL(link) }
   );
+  const appLink = externalAppUrl(params.linkURL);
+  const linkSource = params.frame?.url;
+  if (appLink && origin && secureOrigin(linkSource) === origin) {
+    menu.push({ label: 'Open Link in App…', click: () => openExternalApp(contents, appLink, linkSource) });
+  }
+  if (openUniversalLink && link.startsWith('https://') && link.length <= 2048 && origin && secureOrigin(linkSource) === origin) {
+    menu.push({ label: 'Open Link in App…', click: async () => {
+      if (contents.isDestroyed() || contents !== showing?.webContents || contents.mainFrame !== params.frame ||
+          contents.getURL() !== linkSource) return;
+      const opened = await openUniversalLink(link).catch(() => false);
+      if (!opened && window && !window.isDestroyed() && contents === showing?.webContents) {
+        void dialog.showMessageBox(window, { message: 'No app available for this link', detail: 'You can still open the link in NOVA.' });
+      }
+    } });
+  }
   if (image) menu.push(
     { label: 'Open Image in New Tab', click: () => newTab(image) },
     { label: 'Copy Image', click: () => contents.copyImageAt(params.x, params.y) },
@@ -402,13 +570,17 @@ function pageContextMenu(contents, params) {
       { label: 'Forward', enabled: current.canForward, click: () => act('forward') },
       { label: 'Reload', click: () => act('reload') },
       { type: 'separator' },
+      translationMenu(() => contents),
+      ...(process.platform === 'darwin' && !privateMode && webAppPage(contents.getURL()) ? [
+        { label: 'Install This Site as an App…', click: () => void installCurrentWebApp() }
+      ] : []),
       { label: 'Print…', click: () => contents.print() }
     );
-  if (origin === whatsAppOrigin && app.getApplicationNameForProtocol(whatsAppAppUrl)) {
-    menu.push({ type: 'separator' }, {
-      label: 'Open WhatsApp Desktop', click: () => void openWhatsApp(contents, whatsAppAppUrl, false)
-    });
   }
+  if (origin === whatsAppOrigin) {
+    menu.push({ type: 'separator' }, {
+      label: 'Open WhatsApp Desktop…', click: () => openExternalApp(contents, whatsAppAppUrl, contents.getURL())
+    });
   }
   Menu.buildFromTemplate(menu).popup({ window, frame: params.frame });
 }
@@ -444,7 +616,10 @@ function state() {
     spaceId, split, tabs: spaceTabs().map(({ id, title, url, favicon, loading, pinned, error, sleeping }) => ({ id, title, url, favicon, loading, pinned, error, sleeping })),
     media: spaceTabs().filter(tab => tab.media).map(tab => ({ ...tab.media, id: tab.id, favicon: tab.favicon, url: tab.url, tabTitle: tab.title })),
     tabPreviews: tabPreviews?.ready ? { images: tabPreviews.images, source: tabPreviews.source } : undefined,
-    activeId, sidebar: sidebarVisible(), pageBlur, toolbarBlur, searchEngine, preferences, contentBlocking, history, bookmarks, favorites, favoriteLimit,
+    activeId, sidebar: sidebarVisible(), pageBlur, toolbarBlur, searchEngine, preferences, contentBlocking,
+    phishingStatus: browserSafety?.status() ?? 'waiting',
+    canTryHttps: Boolean(current?.error && browserSafety?.warning(current.url) === 'http'),
+    history, bookmarks, favorites, favoriteLimit,
     extensions: [...extensions.values()],
     privateMode,
     defaultBrowser: requestDefaultBrowser ? isDefaultBrowser ? 'default' : 'available' : 'unavailable',
@@ -560,7 +735,6 @@ function setPageBackdrop(top = '', side = '') {
 }
 
 async function refreshPageBackdrop() {
-  if (!backdropDirty || !window || window.isDestroyed()) return;
   const captureSide = sidebar && pageBlur;
   if ((!toolbarBlur && !captureSide) || capturingBackdrop || !showing || fullscreenPage === showing ||
       spotlightVisible || tour?.visible || !window.isFocused() || window.isMinimized()) return;
@@ -569,7 +743,6 @@ async function refreshPageBackdrop() {
   if (!width || !height) return;
 
   const revision = backdropRevision;
-  backdropDirty = false;
   capturingBackdrop = true;
   try {
     const contents = view.webContents;
@@ -602,7 +775,6 @@ function layout() {
   }
   if (showing !== view) {
     backdropRevision++;
-    backdropDirty = true;
     setPageBackdrop();
     if (showing) window.contentView.removeChildView(showing);
     if (view) window.contentView.addChildView(view);
@@ -734,27 +906,15 @@ function openBrowserSearch() {
   installEditMenu(contents);
   const page = showing;
   const backdrop = page?.webContents.capturePage(undefined, { stayHidden: true }).catch(() => undefined);
-  function navigate(url, newWindow) {
-    const destination = webUrl(url);
-    if (spotlight !== view || contents.getURL() !== spotlightUrl || !destination) return;
-    closeSpotlight(false);
-    window.webContents.send('browser:shortcut', 'dismiss-panel');
-    if (newWindow) newTab(destination);
-    else act('go', destination);
-    showing?.webContents.focus();
-  }
-  contents.on('will-navigate', (event, details) => {
-    event.preventDefault();
-    navigate(typeof details === 'string' ? details : details?.url ?? event.url, false);
-  });
-  contents.setWindowOpenHandler(({ url }) => {
-    navigate(url, true);
-    return { action: 'deny' };
-  });
+  // The search overlay stays on its own page and sends destinations through its preload.
+  contents.on('will-navigate', event => event.preventDefault());
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
   contents.on('before-input-event', (event, input) => {
-    if (input.type === 'keyDown' && input.key === 'Escape') {
+    const close = input.key === 'Escape' || (input.key.toLowerCase() === 'k' &&
+      (input.meta || input.control) && !input.shift && !input.alt);
+    if (input.type === 'keyDown' && close) {
       event.preventDefault();
-      closeSpotlight();
+      setImmediate(() => { if (spotlight === view) closeSpotlight(); });
     } else {
       shortCommand(event, input);
     }
@@ -1001,7 +1161,6 @@ function createStartPage() {
   const contents = view.webContents;
   contents.on('before-input-event', shortCommand);
   installEditMenu(contents);
-  contents.on('did-finish-load', () => { if (view === showing) backdropDirty = true; });
   contents.on('will-navigate', (event, details) => {
     const url = typeof details === 'string' ? details : details?.url ?? event.url;
     if (url === startUrl) return;
@@ -1061,20 +1220,22 @@ function load(tab, url) {
       view.setBorderRadius(9);
       layout();
     });
-    for (const name of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
+    for (const name of ['will-redirect', 'will-frame-navigate']) {
       contents.on(name, (event, details) => {
         const destination = typeof details === 'string' ? details : details?.url ?? event.url;
-        if (webUrl(destination)) {
-          if (name !== 'will-navigate' && event.isMainFrame) updatePageUserAgent(contents, destination);
-        } else {
+        if (webUrl(destination)) return;
+        if (!externalAppUrl(destination)) {
           event.preventDefault();
-          if (name === 'will-frame-navigate' && event.isMainFrame) void openWhatsApp(contents, destination);
-      else void openWhatsApp(contents, url);
+        } else if (event.initiator?.url) {
+          event.preventDefault();
+          const source = event.initiator.url;
+          setImmediate(() => openExternalApp(contents, destination, source));
         }
       });
     }
-    contents.setWindowOpenHandler(({ url }) => {
+    contents.setWindowOpenHandler(({ url, referrer }) => {
       if (webUrl(url)) newTab(url);
+      else openExternalApp(contents, url, referrer?.url);
       return { action: 'deny' };
     });
     const visited = (_event, url, main = true) => {
@@ -1108,18 +1269,15 @@ function load(tab, url) {
       publish();
     });
     contents.on('did-start-loading', () => { tab.loading = true; publish(false); });
-    contents.on('did-stop-loading', () => {
-      tab.loading = false;
-      if (view === showing) backdropDirty = true;
-      publish(false);
-    });
+    contents.on('did-stop-loading', () => { tab.loading = false; publish(false); });
     contents.on('did-fail-load', (_event, code, message, url, main) => {
       if (tab.homeForward || !main || code === -3) return;
       loginPrompts?.cancel(contents);
       if (webUrl(url)) tab.url = url;
       tab.loading = false;
       if (split?.ids.includes(tab.id)) split = undefined;
-      tab.error = message;
+      const warning = browserSafety?.warning(url);
+      tab.error = code === -20 && warning ? safetyMessages[warning] : message;
       layout();
       publish(false);
     });
@@ -1131,7 +1289,6 @@ function load(tab, url) {
       }
       if (split?.ids.includes(tab.id)) split = undefined;
       tab.error = 'The page stopped responding.';
-  updatePageUserAgent(contents, url);
       tab.loading = false;
       layout();
       publish(false);
@@ -1199,6 +1356,9 @@ function updatePreference(key, value, persist = true) {
     case 'swipeHistory':
     case 'pinchOverview':
     case 'pinchOpenTab':
+    case 'httpsOnly':
+    case 'blockPhishing':
+    case 'warnDownloads':
     case 'blockAds':
       if (typeof value !== 'boolean') return;
       if (privateMode && ['rememberHistory', 'restoreTabs'].includes(key)) return;
@@ -1212,6 +1372,7 @@ function updatePreference(key, value, persist = true) {
         }
       }
       if (key === 'blockAds') contentBlocker?.setEnabled(value);
+      if (key === 'blockPhishing' && value) browserSafety?.refresh();
       break;
     default: return;
   }
@@ -1412,6 +1573,14 @@ function act(action, value) {
   const tab = active();
   const contents = tab?.view?.webContents;
   switch (action) {
+    case 'try-https': {
+      if (!tab?.error || browserSafety?.warning(tab.url) !== 'http') return;
+      const address = new URL(tab.url);
+      address.protocol = 'https:';
+      return load(tab, address.href);
+    }
+    case 'install-web-app': return installCurrentWebApp();
+    case 'show-web-apps': if (!privateMode && process.platform === 'darwin') return showInstalledWebApps(); return;
     case 'space-new': {
       const rawName = typeof value === 'string' ? value : value?.name;
       const name = typeof rawName === 'string' && rawName.trim().slice(0, 40);
@@ -1506,11 +1675,7 @@ function act(action, value) {
     case 'home': if (tab) { panel = false; return goHome(tab); } break;
     case 'back':
       if (!tab?.url) return;
-      if (contents?.navigationHistory.canGoBack()) {
-        const history = contents.navigationHistory;
-        updatePageUserAgent(contents, history.getEntryAtIndex(history.getActiveIndex() - 1)?.url);
-        history.goBack();
-      }
+      if (contents?.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
       else if (tab?.fromHome) return goHome(tab);
       break;
     case 'forward':
@@ -1518,18 +1683,14 @@ function act(action, value) {
         Object.assign(tab, tab.homeForward, { homeForward: undefined, fromHome: true });
         contents?.setAudioMuted(Boolean(tab.homeMuted));
         tab.homeMuted = undefined;
-      } else if (contents?.navigationHistory.canGoForward()) {
-        const history = contents.navigationHistory;
-        updatePageUserAgent(contents, history.getEntryAtIndex(history.getActiveIndex() + 1)?.url);
-        history.goForward();
-      }
+      } else if (contents?.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
       break;
     case 'reload':
       if (tab?.error) return load(tab, tab.url);
       if (tab?.loading) contents?.stop();
       else contents?.reload();
       break;
-    case 'sidebar': sidebar = typeof value === 'boolean' ? value : !sidebar; backdropDirty = true; if (!sidebar) closeMediaPopup(); break;
+    case 'sidebar': sidebar = typeof value === 'boolean' ? value : !sidebar; if (!sidebar) closeMediaPopup(); break;
     case 'media-expand':
       if (value === true) openMediaPopup();
       else scheduleMediaPopupClose();
@@ -1596,14 +1757,12 @@ function act(action, value) {
       if (typeof value !== 'boolean') return;
       pageBlur = value;
       backdropRevision++;
-      backdropDirty = true;
       if (!pageBlur) setPageBackdrop(pageBackdrop.top);
       break;
     case 'toolbar-blur':
       if (typeof value !== 'boolean') return;
       toolbarBlur = value;
       backdropRevision++;
-      backdropDirty = true;
       if (!toolbarBlur) setPageBackdrop('', pageBackdrop.side);
       break;
     case 'search-engine':
@@ -1695,7 +1854,7 @@ async function launch() {
     vault = passwordVault(join(app.getPath('userData'), 'saved-logins.bin'));
   }
   const stored = saved.preferences ?? {};
-  for (const key of ['sidebar', 'toolbar', 'fontSize', 'defaultZoom', 'newTabPage', 'sleepTabs', 'restoreTabs', 'rememberHistory', 'liveSuggestions', 'offerSaveLogins', 'blockAds', 'swipeHistory', 'pinchOverview', 'pinchOpenTab']) {
+  for (const key of ['sidebar', 'toolbar', 'fontSize', 'defaultZoom', 'newTabPage', 'sleepTabs', 'restoreTabs', 'rememberHistory', 'liveSuggestions', 'offerSaveLogins', 'blockAds', 'swipeHistory', 'pinchOverview', 'pinchOpenTab', 'httpsOnly', 'blockPhishing', 'warnDownloads']) {
     if (!Object.hasOwn(stored, key)) continue;
     const value = key === 'sidebar' && !saved.configurableTools && Array.isArray(stored[key])
       ? [...stored[key], 'tray', 'spaces'] : stored[key];
@@ -1716,11 +1875,15 @@ async function launch() {
   }));
 
   webSession = session.fromPartition(privateMode ? 'nova-private-web' : 'persist:nova-web', { cache: !privateMode });
+  // Keep the real Chromium version and platform. Changing a view's user agent
+  // during navigation can reload the page while Electron is handling that request.
+  webSession.setUserAgent(webSession.getUserAgent().replace(/\s+(?:NOVABrowser|Electron)\/[\w.-]+/g, ''));
   if (process.platform === 'darwin') {
     webSession.registerPreloadScript({ type: 'frame', filePath: join(root, 'desktop/trackpad.cjs') });
     let gesture;
     try {
       const trackpad = createRequire(import.meta.url)('./native/trackpad.node');
+      openUniversalLink = trackpad.openUniversalLink;
       if (app.isPackaged && !privateMode) {
         requestDefaultBrowser = trackpad.requestDefaultBrowser;
         swapAppBundles = trackpad.swapAppBundles;
@@ -1790,9 +1953,6 @@ async function launch() {
     act(action, value);
     if (action === 'select') closeMediaPopup();
   });
-  ipcMain.on('nova:page-scrolled', event => {
-    if (event.sender === showing?.webContents && event.senderFrame === event.sender.mainFrame) backdropDirty = true;
-  });
   ipcMain.on('nova:media', (event, media) => {
     if (event.senderFrame !== event.sender.mainFrame) return;
     const tab = tabs.find(item => item.view?.webContents === event.sender);
@@ -1803,25 +1963,24 @@ async function launch() {
       artwork: typeof media.artwork === 'string' ? webUrl(media.artwork) : '',
       video: media.video === true, playing: media.playing === true,
       currentTime: Number.isFinite(media.currentTime) ? Math.max(0, media.currentTime) : 0,
-    onExternal: (contents, details) => {
-      if (details.isMainFrame && secureOrigin(details.requestingUrl) === whatsAppOrigin) {
-        void openWhatsApp(contents, details.externalURL);
-      }
-    },
       duration: Number.isFinite(media.duration) ? Math.max(0, media.duration) : 0
     } : undefined;
     publish(false);
   });
+  browserSafety = await createBrowserSafety(join(app.getPath('userData'), 'phishing-hosts.txt'), preferences, () => publish(false));
   contentBlocker = createContentBlocker(webSession, join(app.getPath('userData'), 'ad-filter-cache-v2.bin'), status => {
     contentBlocking = status;
     publish(false);
   }, url => {
     try { return adExceptions.has(new URL(url).origin); }
     catch { return false; }
-  });
+  }, browserSafety.warning);
   contentBlocker.setEnabled(preferences.blockAds);
   webSession.setDownloadPath(preferences.downloadFolder);
   installPermissions(webSession, {
+    onExternal: (contents, details) => {
+      openExternalApp(contents, details.externalURL, details.requestingUrl);
+    },
     onDeviceAccess: contents => deviceTabs.add(contents),
     getWindow: () => window,
     isActive: contents => showing?.webContents === contents,
@@ -1833,12 +1992,27 @@ async function launch() {
       if (typeof path === 'string' && isAbsolute(path)) await loadExtensionFolder(path);
     }
   }
-  webSession.on('will-download', (_event, item) => {
+  webSession.on('will-download', (event, item) => {
     const filename = basename(item.getFilename()) || 'download';
-    item.setSaveDialogOptions({ defaultPath: join(preferences.downloadFolder, filename) });
-    const entry = { id: randomUUID(), name: item.getFilename(), status: 'progressing', progress: 0 };
-    downloadItems.set(entry.id, item);
+    if (browserSafety.warning(item.getURL())) {
+      event.preventDefault();
+      downloads = [{ id: randomUUID(), name: filename, status: 'cancelled', progress: 0 }, ...downloads].slice(0, 80);
+      publish();
+      return;
+    }
+    const needsApproval = preferences.warnDownloads && riskyDownload(filename, item.getMimeType());
+    const entry = { id: randomUUID(), name: filename, status: needsApproval ? 'paused' : 'progressing', progress: 0 };
     downloads = [entry, ...downloads].slice(0, 80);
+    if (needsApproval) {
+      protectDownload(item, filename, preferences.downloadFolder, (status, path) => {
+        Object.assign(entry, { status, path, progress: status === 'completed' ? 100 : entry.progress });
+        publish();
+      });
+      publish();
+      return;
+    }
+    item.setSaveDialogOptions({ defaultPath: join(preferences.downloadFolder, filename) });
+    downloadItems.set(entry.id, item);
     publish();
     item.on('updated', (_event, status) => {
       entry.status = item.isPaused() ? 'paused' : status;
@@ -1857,6 +2031,11 @@ async function launch() {
     { label: 'File', submenu: [
       { label: 'New Tab', accelerator: 'CommandOrControl+T', click: () => newTab() },
       { label: 'New Private Window', accelerator: 'CommandOrControl+Shift+N', click: () => void openPrivateWindow() },
+      ...(process.platform === 'darwin' && !privateMode ? [
+        { label: 'Open Page in Safari', click: openPageInSafari },
+        { label: 'Install This Site as an App…', click: () => void installCurrentWebApp() },
+        { label: 'Show Installed Web Apps', click: () => void showInstalledWebApps() }
+      ] : []),
       { type: 'separator' },
       { role: 'close' }
     ] },
@@ -1865,6 +2044,7 @@ async function launch() {
       label: 'View',
       submenu: [
         { label: 'Take the NOVA Tour', click: () => void openTour() },
+        translationMenu(() => showing?.webContents),
         { type: 'separator' },
         { label: 'Search or Enter Address', accelerator: 'CommandOrControl+K', click: openBrowserSearch },
         { label: 'Toggle Sidebar', accelerator: 'CommandOrControl+Shift+S', click: () => act('sidebar') },
@@ -1891,7 +2071,7 @@ async function launch() {
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('before-input-event', shortCommand);
   installEditMenu(window.webContents);
-  window.on('resize', () => { backdropDirty = true; layout(); if (mediaExpanded) openMediaPopup(); });
+  window.on('resize', () => { layout(); if (mediaExpanded) openMediaPopup(); });
   window.on('move', () => { if (mediaExpanded) openMediaPopup(); });
   window.on('focus', checkDefaultBrowser);
   if (app.isPackaged && process.platform === 'darwin' && !privateMode) {
@@ -1950,6 +2130,18 @@ async function launch() {
   ipcMain.on('spotlight:close', event => {
     if (event.sender === spotlight?.webContents && event.senderFrame?.url === spotlightUrl) closeSpotlight();
   });
+  ipcMain.on('spotlight:open', (event, url, newWindow) => {
+    if (event.sender !== spotlight?.webContents || event.senderFrame?.url !== spotlightUrl ||
+        window.isDestroyed() || typeof url !== 'string' || url.length > 8192 ||
+        typeof newWindow !== 'boolean') return;
+    const destination = webUrl(url);
+    if (!destination) return;
+    closeSpotlight(false);
+    window.webContents.send('browser:shortcut', 'dismiss-panel');
+    if (newWindow) newTab(destination);
+    else act('go', destination);
+    showing?.webContents.focus();
+  });
   startPage = createStartPage();
   void startPage.webContents.loadURL(spaceHome()).catch(error => console.error('Could not load the NOVA dashboard:', error));
   if (!pendingExternalLinks.length) {
@@ -1983,7 +2175,98 @@ async function launch() {
   }
 }
 
-app.whenReady().then(launch).catch(error => {
+async function launchWebApp() {
+  const profile = app.getPath('userData');
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
+  const descriptor = await readWebApp(profile, webAppId);
+  const start = webAppPage(descriptor.url);
+  const origin = new URL(start).origin;
+  const browserProfile = dirname(dirname(profile));
+  const saved = await readFile(join(browserProfile, 'browser-session.json'), 'utf8').then(JSON.parse).catch(() => ({}));
+  const settings = defaultPreferences();
+  for (const key of ['httpsOnly', 'blockPhishing', 'warnDownloads', 'blockAds']) {
+    if (typeof saved.preferences?.[key] === 'boolean') settings[key] = saved.preferences[key];
+  }
+  app.setName(descriptor.name);
+  const appSession = session.fromPartition('persist:nova-web-app');
+  appSession.setUserAgent(appSession.getUserAgent().replace(/\s+(?:NOVABrowser|Electron)\/[\w.-]+/g, ''));
+  const safety = await createBrowserSafety(join(browserProfile, 'phishing-hosts.txt'), settings);
+  const blocker = createContentBlocker(appSession, join(profile, 'ad-filter-cache-v2.bin'), () => {}, undefined, safety.warning);
+  blocker.setEnabled(settings.blockAds);
+  const decisions = new Map();
+  installPermissions(appSession, {
+    getWindow: () => window,
+    isActive: contents => window?.webContents === contents,
+    readDecision: (site, key) => decisions.get(site)?.[key],
+    writeDecision: (site, keys, value) => decisions.set(site, {
+      ...decisions.get(site), ...Object.fromEntries(keys.map(key => [key, value]))
+    })
+  });
+  appSession.on('will-download', (event, item) => {
+    const filename = basename(item.getFilename()) || 'download';
+    if (safety.warning(item.getURL())) event.preventDefault();
+    else if (settings.warnDownloads && riskyDownload(filename, item.getMimeType())) {
+      protectDownload(item, filename, app.getPath('downloads'));
+    } else item.setSaveDialogOptions({ defaultPath: join(app.getPath('downloads'), filename) });
+  });
+  window = new BrowserWindow({
+    title: `${descriptor.name} · ${new URL(start).hostname}`, width: 1180, height: 820,
+    webPreferences: { ...webPreferences, session: appSession }
+  });
+  window.on('page-title-updated', event => event.preventDefault());
+  app.on('second-instance', () => {
+    if (window.isMinimized()) window.restore();
+    window.focus();
+  });
+  app.on('window-all-closed', () => app.quit());
+  const contents = window.webContents;
+  function handoff(url) {
+    const address = webUrl(url);
+    if (!address || safety.warning(address)) return;
+    void shell.openExternal(address).catch(() => {});
+  }
+  for (const eventName of ['will-frame-navigate', 'will-redirect']) {
+    contents.on(eventName, event => {
+      if (!event.isMainFrame) return;
+      if (webAppPage(event.url) && siteOrigin(event.url) === origin) return;
+      event.preventDefault();
+      if (eventName === 'will-frame-navigate' && event.initiator === contents.mainFrame) {
+        const address = event.url;
+        setImmediate(() => handoff(address));
+      }
+    });
+  }
+  contents.setWindowOpenHandler(({ url }) => {
+    if (webAppPage(url) && siteOrigin(url) === origin) setImmediate(() => {
+      if (!contents.isDestroyed()) void contents.loadURL(url).catch(() => {});
+    });
+    else setImmediate(() => handoff(url));
+    return { action: 'deny' };
+  });
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    { label: 'File', submenu: [{ label: 'Open in Browser', click: () => handoff(contents.getURL()) }, { role: 'close' }] },
+    { role: 'editMenu' },
+    { label: 'View', submenu: [
+      { role: 'reload' }, translationMenu(() => contents), { role: 'togglefullscreen' }
+    ] },
+    { role: 'windowMenu' }
+  ]));
+  try {
+    await contents.loadURL(start);
+    if (siteOrigin(contents.getURL()) !== origin) throw Error('The site redirected outside the app');
+  } catch {
+    if (!window.isDestroyed()) void dialog.showMessageBox(window, {
+      message: 'This web app couldn’t load',
+      detail: safetyMessages[safety.warning(start)] || 'Some websites require a regular browser tab to open or sign in.'
+    });
+  }
+}
+
+app.whenReady().then(webAppId ? launchWebApp : launch).catch(error => {
   console.error(error);
   app.exit(1);
 });
