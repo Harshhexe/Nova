@@ -21,6 +21,7 @@ type BrowserState = {
   split?: { ids: string[]; ratio: number };
   tray: TrayItem[];
   privateMode: boolean;
+  browserVersion: string;
   defaultBrowser: 'default' | 'available' | 'unavailable';
   update?: { version: string; installing: boolean; progress: number };
   findResult?: { matches: number; active: number };
@@ -62,7 +63,7 @@ declare global {
   }
 }
 
-const initial: BrowserState = { spaces: [], spaceId: "personal", tray: [], privateMode: false, defaultBrowser: 'unavailable', savedLogins: [], tabs: [], sidebar: true, pageBlur: true, toolbarBlur: true, searchEngine: 'google', zoom: 100, platform: '', history: [], bookmarks: [], favorites: [], favoriteLimit: 0, downloads: [],
+const initial: BrowserState = { spaces: [], spaceId: "personal", tray: [], privateMode: false, browserVersion: '', defaultBrowser: 'unavailable', savedLogins: [], tabs: [], sidebar: true, pageBlur: true, toolbarBlur: true, searchEngine: 'google', zoom: 100, platform: '', history: [], bookmarks: [], favorites: [], favoriteLimit: 0, downloads: [],
   media: [], contentBlocking: 'off', phishingStatus: 'waiting',
   extensions: [],
   preferences: { sleepTabs: true, httpsOnly: false, blockPhishing: true, warnDownloads: true, sidebar: ['bookmarks', 'history', 'downloads'], toolbar: ['back', 'forward', 'reload', 'bookmark', 'copy', 'new-tab', 'tabs'], fontSize: 16, defaultZoom: 100, newTabPage: 'dashboard', restoreTabs: true, rememberHistory: true, liveSuggestions: true, offerSaveLogins: true, blockAds: true, swipeHistory: true, pinchOverview: true, pinchOpenTab: true, downloadFolder: '' }
@@ -967,6 +968,9 @@ function Browser() {
             </label>
           </>}
           {settingsSection === 'browser' && <>
+            {state.browserVersion && <div className="setting-row">
+              <span><strong>NOVA version</strong><small>{state.browserVersion}</small></span>
+            </div>}
             <label className="setting-row"><span><strong>Sleeping tabs</strong><small>Release memory after 15 minutes of inactivity. Select a sleeping tab to reload it.</small></span>
               <input type="checkbox" checked={prefs.sleepTabs} onChange={e => run('preference', { key: 'sleepTabs', value: e.target.checked })}/></label>
             <h2 className="settings-group-title">Appearance</h2>

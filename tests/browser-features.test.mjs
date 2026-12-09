@@ -30,6 +30,8 @@ test('hosted translation strips queries and fragments and rejects private addres
   assert.equal(result.origin, 'https://translate.google.com');
   assert.equal(result.searchParams.get('u'), 'https://example.com/article');
   assert.equal(result.searchParams.get('tl'), 'hi');
+  const withQuery = new URL(hostedTranslationUrl('https://example.com/article?id=42#fragment', 'hi', true));
+  assert.equal(withQuery.searchParams.get('u'), 'https://example.com/article?id=42');
   assert.equal(hostedTranslationUrl('https://docs.internal/content', 'en'), '');
   assert.equal(hostedTranslationUrl('https://user:pass@example.com', 'en'), '');
   assert.equal(hostedTranslationUrl('http://127.0.0.1:3030', 'en'), '');

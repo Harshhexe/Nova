@@ -4,14 +4,14 @@ export const translationLanguages = [
   ['pt', 'Portuguese'], ['zh', 'Chinese']
 ];
 
-export function hostedTranslationUrl(input, targetLanguage) {
+export function hostedTranslationUrl(input, targetLanguage, includeQuery = false) {
   if (!translationLanguages.some(([code]) => code === targetLanguage)) return '';
   let page;
   try { page = new URL(input); } catch { return ''; }
   if (!['http:', 'https:'].includes(page.protocol) || page.username || page.password ||
       !page.hostname.includes('.') || /^[\d.]+$/.test(page.hostname) ||
       /\.(?:local|localhost|internal|invalid|test)\.?$/i.test(page.hostname)) return '';
-  page.search = '';
+  if (!includeQuery) page.search = '';
   page.hash = '';
   const destination = new URL('https://translate.google.com/translate');
   destination.search = new URLSearchParams({ sl: 'auto', tl: targetLanguage === 'zh' ? 'zh-CN' : targetLanguage, u: page.href });

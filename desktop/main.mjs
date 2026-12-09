@@ -10,9 +10,10 @@ import { tmpdir } from 'node:os';
 import { installPermissions, permissionLabels, secureOrigin, siteDataTypes } from './site-controls.mjs';
 import { installLoginPrompts } from './login-prompts.mjs';
 import { passwordVault, fillLogin } from './credentials.mjs';
+import { installPasskeyPrompts } from './passkey-prompts.mjs';
 import { suggestionsHandler } from '../server/suggestions.mjs';
 import { createContentBlocker } from './content-blocker.mjs';
-import { createBrowserUpdater } from './browser-updates.mjs';
+import { createBrowserUpdater, readInstalledVersion } from './browser-updates.mjs';
 import { openTrayStore } from './tray.mjs';
 import { createExternalAppLauncher, externalAppUrl } from './external-apps.mjs';
 import { createBrowserSafety, riskyDownload, safetyMessages } from './browser-safety.mjs';
@@ -22,6 +23,7 @@ import { installWebApp, readWebApp, webAppPage, webAppsDirectory } from './web-a
 const privateMode = app.commandLine.hasSwitch('nova-private');
 const webAppId = app.commandLine.getSwitchValue('nova-web-app');
 const root = fileURLToPath(new URL('../', import.meta.url));
+let { version: browserVersion } = createRequire(import.meta.url)('../package.json');
 const chromePath = join(root, 'desktop-dist/index.html');
 const chromeUrl = pathToFileURL(chromePath).href;
 const tourUrl = chromeUrl + '?tour';
@@ -407,16 +409,29 @@ async function translatePage(contents, language) {
   const url = contents.getURL();
   const current = () => window && !window.isDestroyed() && !contents.isDestroyed() &&
     contents.getURL() === url && (webAppId || showing?.webContents === contents);
+  const hosted = language && !privateMode && !webAppId && hostedTranslationUrl(url, language);
+  if (hosted && current()) {
+    const withQuery = hostedTranslationUrl(url, language, true);
+    const hasQuery = withQuery !== hosted;
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'question', title: 'Translate page', message: 'Open a translated copy in Google Translate?',
+      detail: hasQuery
+        ? 'The standard option shares the page address without its query or fragment. Include the query only if the page needs it.'
+        : 'Google Translate receives the public page address and opens a translated copy in a new tab.',
+      buttons: ['Cancel', 'Open in Google Translate', ...(hasQuery ? ['Include Query and Open'] : [])],
+      defaultId: 0, cancelId: 0
+    });
+    if (current() && (response === 1 || (response === 2 && hasQuery))) newTab(response === 2 ? withQuery : hosted);
+    return;
+  }
   const result = await translateDocument(contents, language).catch(() => 'unavailable');
-  if (!language || !current() || ['translated', 'same', 'cancelled'].includes(result)) return;
-  const fallback = result === 'unavailable' && !privateMode && !webAppId && hostedTranslationUrl(url, language);
-  const { response } = await dialog.showMessageBox(window, {
+  if (!language || !current() || ['translated', 'cancelled'].includes(result)) return;
+  await dialog.showMessageBox(window, {
     type: 'info', title: 'Translate page',
-    message: result === 'empty' ? 'This page has no text to translate.' : 'On-device translation is unavailable for this page.',
-    detail: fallback ? 'Google Translate can open a translated copy in a new tab. It receives the public page address without the query or fragment.' : undefined,
-    buttons: fallback ? ['Cancel', 'Open in Google Translate'] : ['OK'], defaultId: 0, cancelId: 0
+    message: result === 'empty' ? 'This page has no text to translate.'
+      : result === 'same' ? 'This page already uses the selected language.'
+      : 'On-device translation is unavailable for this page.'
   });
-  if (fallback && response === 1 && current()) newTab(fallback);
 }
 
 function translationMenu(getContents) {
@@ -621,7 +636,7 @@ function state() {
     canTryHttps: Boolean(current?.error && browserSafety?.warning(current.url) === 'http'),
     history, bookmarks, favorites, favoriteLimit,
     extensions: [...extensions.values()],
-    privateMode,
+    privateMode, browserVersion,
     defaultBrowser: requestDefaultBrowser ? isDefaultBrowser ? 'default' : 'available' : 'unavailable',
     update: updater?.state(),
     findResult,
@@ -1836,6 +1851,9 @@ function act(action, value) {
 }
 
 async function launch() {
+  if (app.isPackaged && process.platform === 'darwin') {
+    browserVersion = await readInstalledVersion().catch(() => browserVersion);
+  }
   const privateAddress = await privateStartAddress();
   file = join(app.getPath('userData'), 'browser-session.json');
   let saved = {};
@@ -1927,6 +1945,13 @@ async function launch() {
       if (!preferences.swipeHistory || !gesture || !showing || event.sender !== gesture.contents || event.sender !== showing.webContents || fullscreenPage === showing) return;
       if (direction !== 'back' && direction !== 'forward') return;
       if (phase === 'preview') window.webContents.send('browser:shortcut', 'swipe-' + direction);
+    });
+  }
+  if (!privateMode) {
+    installPasskeyPrompts({
+      session: webSession, preload: join(root, 'desktop/passkey-preload.cjs'),
+      path: join(app.getPath('userData'), 'saved-passkeys.bin'),
+      getWindow: () => window, isActive: contents => showing?.webContents === contents
     });
   }
   if (vault) {
@@ -2192,6 +2217,11 @@ async function launchWebApp() {
   }
   app.setName(descriptor.name);
   const appSession = session.fromPartition('persist:nova-web-app');
+  installPasskeyPrompts({
+    session: appSession, preload: join(root, 'desktop/passkey-preload.cjs'),
+    path: join(profile, 'saved-passkeys.bin'),
+    getWindow: () => window, isActive: contents => window?.webContents === contents
+  });
   appSession.setUserAgent(appSession.getUserAgent().replace(/\s+(?:NOVABrowser|Electron)\/[\w.-]+/g, ''));
   const safety = await createBrowserSafety(join(browserProfile, 'phishing-hosts.txt'), settings);
   const blocker = createContentBlocker(appSession, join(profile, 'ad-filter-cache-v2.bin'), () => {}, undefined, safety.warning);
@@ -2266,7 +2296,28 @@ async function launchWebApp() {
   }
 }
 
-app.whenReady().then(webAppId ? launchWebApp : launch).catch(error => {
+app.whenReady().then(async () => {
+  const { components } = createRequire(import.meta.url)('electron');
+  if (components) {
+    // The updater may be offline. Let the browser open even if the first CDM
+    // download cannot finish promptly.
+    let timeout;
+    try {
+      await Promise.race([
+        components.whenReady(),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Widevine initialization timed out')), 15_000);
+        })
+      ]);
+      console.info('NOVA media components:', components.status());
+    } catch (error) {
+      console.warn('NOVA media components unavailable at startup:', error.message);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return webAppId ? launchWebApp() : launch();
+}).catch(error => {
   console.error(error);
   app.exit(1);
 });

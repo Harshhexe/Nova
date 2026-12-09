@@ -23,6 +23,11 @@ async function bundleProperty(bundle, key, signal) {
   return stdout.trim();
 }
 
+const installedBundle = () => dirname(dirname(dirname(process.execPath)));
+export function readInstalledVersion(bundle = installedBundle(), signal) {
+  return bundleProperty(bundle, 'NOVAReleaseVersion', signal);
+}
+
 function releaseVersion(value) {
   const match = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:-preview\.(\d{1,6}))?$/.exec(value);
   return match && [Number(match[1]), Number(match[2]), Number(match[3]), match[4] ? Number(match[4]) : Infinity];
@@ -141,7 +146,7 @@ async function stageUpdate(update, bundle, work, staged, signal, onProgress) {
 }
 
 export function createBrowserUpdater({ swapBundles, getWindow, canRestart, prepareRestart, onChange }) {
-  const bundle = dirname(dirname(dirname(process.execPath)));
+  const bundle = installedBundle();
   let update;
   let checking = false;
   let prompting = false;
@@ -157,7 +162,7 @@ export function createBrowserUpdater({ swapBundles, getWindow, canRestart, prepa
     checking = true;
     checkController = new AbortController();
     try {
-      const version = await bundleProperty(bundle, 'NOVAReleaseVersion', checkController.signal);
+      const version = await readInstalledVersion(bundle, checkController.signal);
       const response = await fetch(releasesApi, {
         headers: { Accept: 'application/vnd.github+json' },
         redirect: 'error', signal: AbortSignal.any([checkController.signal, AbortSignal.timeout(12000)])
